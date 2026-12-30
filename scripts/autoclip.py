@@ -8,8 +8,8 @@ autoclip.py — 一键 AI 自动剪辑（零积分 / 纯本地 / 免费模型）
 【模式一：长剪短】输入一个视频文件
   1) 本地转写（faster-whisper，不联网、不花积分），出 .srt 字幕稿
   2) 自动剪掉说话间的静音空白，成片更紧凑
-  3) 【可选，默认关闭】把字幕烧进画面
-     【注意】 防双字幕：原片【本来就有字幕】时千万别开 --burn-sub。
+  3) 【默认开启】把字幕烧进画面（有人在说话就有字幕）
+     【注意】 防双字幕：原片【本来就有字幕】时加 --no-burn-sub，别叠两层。
 
 【模式二：散拼长】输入一个文件夹 或 一个 .zip 素材包
   1) ZIP 自动解压，读出里面所有视频素材
@@ -20,9 +20,10 @@ autoclip.py — 一键 AI 自动剪辑（零积分 / 纯本地 / 免费模型）
   5) 对合辑整体转写出字幕稿，可选烧录(同样遵守防双字幕规则)
   6) 输出一份「剪辑报告」：AI 对每段素材做了什么，讲得清、教得了
 
-用法（学员只需一行）：
-  长剪短：python autoclip.py 你的视频.mp4 [--burn-sub]
-  散拼长：python autoclip.py 素材文件夹 或 素材包.zip [--burn-sub] [--transition fade] [--bgm 音乐.mp3]
+用法（学员只需一行，默认就带字幕）：
+  长剪短：python autoclip.py 你的视频.mp4
+  散拼长：python autoclip.py 素材文件夹 或 素材包.zip [--transition fade] [--bgm 音乐.mp3]
+  原片自带字幕时：加 --no-burn-sub；完全不要字幕时：加 --no-sub
 
 模型：本机已缓存就离线用（秒开、零网络）；没缓存会自动走国内镜像免费下载一次
       （HF 模型免费、无需密钥、不耗积分），之后离线。
@@ -111,7 +112,33 @@ def run(cmd, cwd=None):
 #  公共：转写 / 时长 / 字幕烧录
 # ════════════════════════════════════════════════════════════
 
-def load_model(size):
+def pick_device(force=None):
+    """选择推理设备：auto 时探测 NVIDIA 独显走 CUDA(float16)，否则 CPU(int8)。
+    faster-whisper 推理后端是 ctranslate2（非 torch），用 ctranslate2 探测 CUDA 能力。
+    force 可强制 'cpu' / 'cuda' / 'auto'(默认)。"""
+    if force in ("cpu", "cuda"):
+        return force, ("float16" if force == "cuda" else "int8")
+    try:
+        import ctranslate2
+        if getattr(ctranslate2, "get_cuda_device_count", lambda: 0)() > 0:
+            return "cuda", "float16"
+    except Exception:
+        pass
+    return "cpu", "int8"
+
+
+def resolve_model(size):
+    """技能包若自带 models/faster-whisper-<size>/model.bin，直接用本地目录（完全离线）。
+    精简版不带模型时返回模型名，照旧走 HF 缓存 / 国内镜像下载。
+    这样「学员离线整包」和「精简 zip」共用同一份代码，零配置。"""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    cand = os.path.join(root, "models", "faster-whisper-%s" % size)
+    if os.path.isfile(os.path.join(cand, "model.bin")):
+        return cand
+    return size
+
+
+def load_model(size, device="auto"):
     try:
         from faster_whisper import WhisperModel
     except ImportError:
@@ -119,17 +146,30 @@ def load_model(size):
             "\n【失败】 缺语音识别组件 faster-whisper（装一次，之后永久离线用，不花积分）。\n"
             "   在终端执行这一行：\n"
             "     pip install faster-whisper\n"
-            "   国内网络慢就加镜像：\n"
-            "     pip install faster-whisper -i https://pypi.tuna.tsinghua.edu.cn/simple\n"
+            "   国内网络慢就加镜像（阿里云，已验证收录 faster-whisper）：\n"
+            "     pip install faster-whisper==1.2.1 \"av<19\" -i https://mirrors.aliyun.com/pypi/simple\n"
             "   【注意】 只想拼片、不要字幕？加参数 --no-sub 可以完全跳过转写，直接出片。\n"
         )
+    dev, ct = pick_device(device)
+    print(f"   [设备] 语音转写推理走 {dev} / {ct}"
+          + ("（检测到 NVIDIA 独显，自动加速）" if dev == "cuda" else
+             "（CPU 推理；有独显可加 --device cuda 提速 10-20 倍）"))
+    # 多核参数是 WhisperModel 构造参数，不是 transcribe() 的参数（放错会直接 TypeError）
+    # cpu_threads=0 表示自动吃满所有核；num_workers 保持 1（逐段转写，多 worker 只多吃内存）
+    _kw = {}
+    if dev == "cpu":
+        _kw = {"cpu_threads": max(1, os.cpu_count() or 4), "num_workers": 1}
+    model_ref = resolve_model(size)
+    if model_ref != size:
+        print("   [模型] 使用技能包自带离线模型，不联网、不下载")
     try:
-        return WhisperModel(size, device="cpu", compute_type="int8", local_files_only=True)
+        return WhisperModel(model_ref, device=dev, compute_type=ct,
+                            local_files_only=True, **_kw)
     except Exception:
         print("  （本机无模型缓存，走国内镜像免费下载一次，无需密钥/不耗积分）")
         os.environ["HF_HUB_OFFLINE"] = "0"
         os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
-        return WhisperModel(size, device="cpu", compute_type="int8")
+        return WhisperModel(model_ref, device=dev, compute_type=ct, **_kw)
 
 
 # ════════════════════════════════════════════════════════════
@@ -154,6 +194,7 @@ def safe_codec_args(crf="20", w=None, h=None):
     """统一的 PPT 安全编码参数（level 按分辨率自适应，1080p 竖屏走 4.0）"""
     return ["-c:v", "libx264", "-profile:v", "main", "-level", pick_level(w, h),
             "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", crf,
+            "-threads", "0",
             "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart"]
 
 
@@ -170,21 +211,63 @@ def fmt(t):
     return f"{h:02d}:{m:02d}:{s:06.3f}".replace(".", ",")
 
 
-def is_likely_song(seg, text):
-    """判定这段转写是不是背景歌声/音乐而非人声。
-    实测标定（faster-whisper small，中文）：
-      真人讲话  logprob≈-0.25  nospeech 0.01~0.77
-      背景歌声  logprob -0.34~-0.71，且多为 6~9 字短句、nospeech 常 >0.85
-    规则：logprob < -0.60（置信度低）→ 歌声；
-          或 nospeech>0.85 且短句(<10字) → 歌声。
-    真人最低 -0.25，与 -0.60 之间有充分安全边界，不误杀。
+# initial_prompt 里的原句。whisper 在纯环境音/空镜段会把提示词当成内容吐出来，
+# 实测一批活动素材里 8 段空镜全被转成「请使用简体中文输出。请使用简体中文输出。」
+# 这种幻觉绝不能烧进字幕、也不该出现在给学员看的文字稿里。
+_PROMPT_FRAGMENTS = ("以下是普通话的内容片段", "请使用简体中文输出", "使用简体中文输出")
+_PROMPT_CHARS = set("以下是普通话的内容片段请使用简体中文输出")
+_PUNCT_RE = re.compile(r"[\s，,。.、；;！!？?：:\"'“”‘’\-—…]+")
+_HAN_RE = re.compile(r"[\u4e00-\u9fff]")
+# 解码乱码常见形态：连续 4 个以上相同字母/数字（实测「ＧＧＧＧ」「aaaa」）
+_REPEAT_ALNUM_RE = re.compile(r"([A-Za-z0-9Ａ-Ｚａ-ｚ０-９])\1{3,}")
+
+
+def is_prompt_hallucination(text):
+    """整段文本由 initial_prompt 片段拼成 → 判定为 whisper 幻觉，丢弃。
+    只丢「纯粹是提示词」的段；只要还夹着别的真实内容就保留，不误杀。
+    两级判定：① 精确：完全由提示词片段拼成；② 兜底：whisper 会重复/多字
+    （实测「请使使用简体中文输出」），只要整段全由提示词用字构成且不超长，仍判幻觉。
+    纯标点/空白也没有任何可烧的内容，一并丢弃。"""
+    t = _PUNCT_RE.sub("", text)
+    if not t:
+        return True
+    s = t
+    for frag in _PROMPT_FRAGMENTS:  # 长片段在前，避免残留「请」字
+        s = s.replace(frag, "")
+    if s == "":
+        return True
+    if 8 <= len(t) <= 40 and set(t) <= _PROMPT_CHARS:
+        return True
+    return False
+
+
+def is_non_speech(seg, text):
+    """判断这段转写是不是「明确的非语言噪声」，只在高置信证据下才丢弃。
+
+    2026-11-05 重新标定（faster-whisper **base** 模型，16 段妇联培训素材全量实测）：
+      真人讲话    logprob -0.1489 ~ -0.7537，其中 0861 截成 8s 短切片后降到 -0.6716
+      提示词幻觉  logprob -0.3523 ~ -0.5581（已由 is_prompt_hallucination 单独处理）
+      噪声/乱码   logprob -0.9640 ~ -1.0360（纯标点、ＧＧＧＧ）
+    结论：logprob 与「是不是人声」没有可靠相关性。旧规则 `lp < -0.60` 是拿
+    **small 模型 + 完整长音频**标定的，换成 base 模型 + 选段短切片后会把真人
+    讲话整段丢掉，造成「画面里有人在说话却没有字幕」——已废弃。
+
+    新原则：只要文本里有连贯汉字就保留（个别同音错字交给人工校对），
+    只丢弃四类「连字都不成句」的解码噪声。VAD 已过滤静音，不必靠概率再砍。
     """
-    lp = getattr(seg, "avg_logprob", 0)
-    ns = getattr(seg, "no_speech_prob", 0)
-    if lp < -0.60:
-        return True
-    if ns > 0.85 and len(text) < 10:
-        return True
+    t = _PUNCT_RE.sub("", text)
+    if not t:
+        return True                                   # 纯标点 / 空白
+    han = len(_HAN_RE.findall(t))
+    if han < 2:
+        return True                                   # 没有连贯汉字
+    if _REPEAT_ALNUM_RE.search(t):
+        return True                                   # ＧＧＧＧ / aaaa 类乱码
+    if len(t) >= 6 and len(set(t)) / len(t) < 0.35:
+        return True                                   # 同字重复占比过高
+    # 不再用 no_speech_prob / avg_logprob 做任何判定：16 段实测里 ns 最高才 0.79、
+    # 真人讲话 lp 最低 -0.75，概率值区分不出人声与噪声，却会误杀「下班。」这类
+    # 只有两个字的真人短句。VAD 已经滤掉静音，判定就只看文本形态。
     return False
 
 
@@ -216,10 +299,12 @@ def has_audio_stream(path):
     return True
 
 
-def transcribe(video, model_size, outdir, name, skip_music=True):
+def transcribe(video, model_size, outdir, name, skip_music=True, device="auto",
+               keep_all=False):
     """转写视频出 SRT。
-    skip_music=True 时过滤掉「高概率无人声」的段（歌声/BGM 会被 whisper 转出
-    满篇错别字歌词，烧上去就是灾难）——宁可不烧，不瞎编。
+    skip_music=True 时只过滤「明确的非语言噪声」（纯标点/乱码/无汉字），
+    有连贯汉字的段一律保留，避免「人在说话却没字幕」。
+    keep_all=True（--keep-song）连噪声也保留，用于排查或极端兜底。
 
     【无音轨不崩】录屏、会议录像、无人机空镜常常没有声音，
     faster-whisper 解音频会报 "Output file does not contain any stream"，
@@ -232,45 +317,86 @@ def transcribe(video, model_size, outdir, name, skip_music=True):
         print("      成片照常产出，只是不带字幕 —— 这不是故障。")
         open(srt_path, "w", encoding="utf-8").close()
         return srt_path
-    model = load_model(model_size)
+    model = load_model(model_size, device)
     print(f"① 本地转写（模型 {model_size}）…")
-    # initial_prompt 纠偏：whisper 中文默认吐繁体，用简体样句拉回简体
-    try:
-        segments, info = model.transcribe(
-            video, language="zh", beam_size=5, vad_filter=True,
-            initial_prompt="以下是普通话的内容片段，请使用简体中文输出。")
-    except Exception as ex:
-        print(f"   【注意】 转写失败：{_brief(ex)}")
-        print("      已跳过字幕，成片照常产出（可以改用人工校对字幕）。")
-        open(srt_path, "w", encoding="utf-8").close()
-        return srt_path
-    srt_path = os.path.join(outdir, name + ".srt")
-    idx = 0
-    skipped = 0
-    # 兜底：若 opencc 可用，再做一次 t2s（initial_prompt 偶尔不听话）
+    # 【2026-11-05 关键修复】不要再给 whisper 传 initial_prompt。
+    # 旧版用「以下是普通话的内容片段，请使用简体中文输出。」来纠简体，实测在
+    # 8 秒短切片上这句提示词会压过真实语音，whisper 直接把提示词原样吐出来
+    # （"请使用简体中文输出。"），真人讲话整段消失 → 画面有人在说话却没字幕。
+    # 原始完整素材够长时不会犯，所以这 bug 只在选段/切片模式暴露，非常隐蔽。
+    # 简体改由 opencc 在写出前统一转换（下面 _cc），既准确又不污染识别。
     _cc = None
     try:
         from opencc import OpenCC
         _cc = OpenCC("t2s")
     except Exception:
         pass
-    with open(srt_path, "w", encoding="utf-8") as f:
-        for seg in segments:
+
+    def _run(kw):
+        """跑一轮转写，返回 (有效行, 丢弃段数, 丢弃样例)。"""
+        segs, _ = model.transcribe(video, **kw)
+        rows, samples, ndrop = [], [], 0
+        for seg in segs:
             text = seg.text.strip()
             if not text:
                 continue
-            if skip_music and is_likely_song(seg, text):
-                skipped += 1
+            if _cc:
+                text = _cc.convert(text)
+            why = ""
+            if not keep_all and skip_music and is_non_speech(seg, text):
+                why = "非语音噪声"
+            elif not keep_all and is_prompt_hallucination(text):
+                why = "提示词幻觉"
+            if why:
+                ndrop += 1
+                if len(samples) < 3:
+                    samples.append(f"{why}「{text[:20]}」")
                 continue
-            idx += 1
-            start = max(0, seg.start)
-            f.write(f"{idx}\n{fmt(start)} --> {fmt(seg.end)}\n{text}\n\n")
+            rows.append((max(0, seg.start), seg.end, text))
+        return rows, ndrop, samples
+
+    try:
+        rows, skipped, dropped_samples = _run(
+            dict(language="zh", beam_size=5, vad_filter=True))
+    except Exception as ex:
+        print(f"   【注意】 转写失败：{_brief(ex)}")
+        print("      已跳过字幕，成片照常产出（可以改用人工校对字幕）。")
+        open(srt_path, "w", encoding="utf-8").close()
+        return srt_path
+
+    # 兜底：一轮下来一条可烧内容都没有时，换更宽松的参数重试一次。
+    # 短切片、弱人声、现场嘈杂都可能让 VAD 或 beam search 空手而归；
+    # condition_on_previous_text=False 还能压掉「好好好…」式重复幻觉。
+    if not rows and not keep_all:
+        print("   【注意】 首轮没转出可烧内容，用备用参数重试一次…")
+        try:
+            rows2, skipped2, samples2 = _run(
+                dict(language="zh", beam_size=1, vad_filter=False,
+                     condition_on_previous_text=False))
+            if rows2:
+                rows, skipped, dropped_samples = rows2, skipped2, samples2
+                print(f"   备用参数找回 {len(rows)} 段人声。")
+        except Exception as ex:
+            print(f"   【注意】 备用转写也失败：{_brief(ex)}")
+
+    srt_path = os.path.join(outdir, name + ".srt")
+    with open(srt_path, "w", encoding="utf-8") as f:
+        for i, (a, b, text) in enumerate(rows, 1):
+            f.write(f"{i}\n{fmt(a)} --> {fmt(b)}\n{text}\n\n")
+    idx = len(rows)
     print(f"   字幕稿：{srt_path}（{idx} 段）")
     if skipped:
-        print(f"    跳过 {skipped} 段疑似歌声/音乐（无人声）——歌词识别错别字多，宁可不烧。")
+        print("    丢弃 %d 段非语音内容：%s" % (skipped, "；".join(dropped_samples)))
+        print("      这些不是人声，不烧进字幕；确需全部保留可加 --keep-song。")
     if idx == 0:
-        print("   【注意】 没转写出任何文字：这段素材可能没有人声（纯音乐/纯画面/环境音）。")
-        print("      没人声就不烧字幕——AI 不瞎编，这是正常行为，不是故障。")
+        if skipped:
+            # 以前这里一律打印「没人声，正常行为，不是故障」，会把误杀伪装成正常，
+            # 用户看到「人在说话却没字幕」根本无从排查。现在按真实原因分别说明。
+            print("   【注意】 转到了内容，但全部被判为非语音/提示词幻觉，没有可烧的字幕。")
+            print("      若画面里确实有人在说话，加 --keep-song 重跑即可强制保留全部转写。")
+        else:
+            print("   【注意】 没转写出任何文字：这段素材可能没有人声（纯音乐/纯画面/环境音）。")
+            print("      没人声就不烧字幕——AI 不瞎编，这是正常行为，不是故障。")
     return srt_path
 
 
@@ -551,8 +677,8 @@ def has_burned_subtitle(video):
 
 
 def process_segment(raw, idx, tmp, args, W, H, want_sub=None, note="", want_mute=False):
-    """单段完整处理（转写/OCR/字幕决策都基于【原始切片】，拉音量会破坏 vad 的歌声过滤）：
-    1) 单独转写原始切片 —— 纯背景歌声被过滤（不烧，AI 不瞎编）
+    """单段完整处理（转写/OCR/字幕决策都基于【原始切片】，拉音量会破坏 vad 过滤）：
+    1) 单独转写原始切片 —— 只丢纯标点/乱码等非语音噪声，真人讲话一律保留
     2) OCR 检测原始切片是否带文字 —— 有就保守不烧（防双层，宁可漏烧）
     3) 有人声 且 画面干净 → 统一画面后烧字幕
     want_sub: None=按 args 默认；True=本段强制转写烧字幕；False=本段完全跳过（省时间）
@@ -584,7 +710,8 @@ def process_segment(raw, idx, tmp, args, W, H, want_sub=None, note="", want_mute
         srt = manual
         print(f"    用人工校对字幕：{os.path.basename(manual)}")
     else:
-        srt = transcribe(raw, args.model, tmp, f"seg{idx:02d}")
+        srt = transcribe(raw, args.model, tmp, f"seg{idx:02d}", device=args.device,
+                         keep_all=getattr(args, "keep_song", False))
     has_speech = os.path.getsize(srt) > 0
     if not has_speech:
         return dst, "无人声 → 不烧字幕"
@@ -684,7 +811,8 @@ def mode_condense(args):
     else:
         # 【注意】 必须在【粗剪】上转写：原片剪掉静音后时间轴已变，若在原片转写，
         # 字幕会越往后越错位（原片351s→粗剪258s，结尾最大偏移~93s）。
-        srt = transcribe(cut, args.model, args.outdir, name)
+        srt = transcribe(cut, args.model, args.outdir, name, device=args.device,
+                         keep_all=getattr(args, "keep_song", False))
 
         if args.burn_sub:
             if os.path.getsize(srt) > 0:
@@ -695,14 +823,15 @@ def mode_condense(args):
                     print("      确认是背景屏文字要强烧，加 --force-sub 重跑。")
                 else:
                     if detected is None:
-                        print("   【说明】 字幕检测不确定，按你的 --burn-sub 执行")
+                        print("   【说明】 未装 OCR 组件，无法自动查原片字幕，按默认策略烧字幕。")
+                        print("      若你的原片本来就有字幕，请加 --no-burn-sub 重跑，避免双层。")
                     print("③ 烧字幕…")
                     burn_sub(cut, srt, sub)
                     print(f"   带字幕成片：{sub}")
             else:
                 print("③ 跳过烧字幕：没转写出文字（无人声），无可烧内容。")
         else:
-            print("③ 字幕未烧录（默认关闭，防双字幕）。原片无字幕想加字幕就加 --burn-sub 重跑。")
+            print("③ 按 --no-burn-sub 未烧字幕（字幕稿 .srt 已生成，可人工校对）。")
     print("\n【OK】 完成。输出在：", args.outdir)
 
 
@@ -716,10 +845,10 @@ def natural_key(p):
             for t in re.split(r"(\d+)", os.path.basename(p))]
 
 
-def unzip_if_needed(path):
+def unzip_if_needed(path, workdir=None):
     """输入是 zip 就解压到临时目录，返回素材目录"""
     if path.lower().endswith(".zip"):
-        dst = make_tmp("clipzip_", getattr(args, "workdir", None))
+        dst = make_tmp("clipzip_", workdir)
         print(f"② 解压素材包 {os.path.basename(path)} …")
         with zipfile.ZipFile(path) as z:
             z.extractall(dst)
@@ -943,7 +1072,7 @@ def mode_stitch(args):
     if not os.path.exists(src_path):
         sys.exit(f"【失败】 找不到：{src_path}")
 
-    folder = unzip_if_needed(src_path)
+    folder = unzip_if_needed(src_path, getattr(args, "workdir", None))
     clips = collect_videos(folder)
     if not clips:
         sys.exit("【失败】 没在素材里找到视频文件（支持 mp4/mov/mkv/avi/m4v/ts/flv/wmv/webm）。")
@@ -1088,7 +1217,7 @@ def mode_draft(args):
     """第一步：把素材文件夹/zip 里的每段素材转写成带时间戳的文字稿，
     产出 文字稿.md（人/AI 看它挑段）+ picks模板.txt（照着填）。"""
     src_path = args.video
-    folder = unzip_if_needed(src_path)
+    folder = unzip_if_needed(src_path, getattr(args, "workdir", None))
     clips = collect_videos(folder)
     if not clips:
         sys.exit("【失败】 没在素材里找到视频文件。")
@@ -1098,7 +1227,15 @@ def mode_draft(args):
     md = os.path.join(args.outdir, base + "_文字稿.md")
     tpl = os.path.join(args.outdir, base + "_picks模板.txt")
     print(f"② 转写 {len(clips)} 段素材出文字稿（供人/WorkBuddy/豆包挑选）…")
-    model = load_model(args.model)
+    model = load_model(args.model, args.device)
+    # 与 transcribe() 保持一致：不传 initial_prompt（短切片会把提示词当内容吐出来），
+    # 简体由 opencc 转换。文字稿和最终字幕才不会对不上。
+    _cc = None
+    try:
+        from opencc import OpenCC
+        _cc = OpenCC("t2s")
+    except Exception:
+        pass
     with open(md, "w", encoding="utf-8") as fm, open(tpl, "w", encoding="utf-8") as ft:
         fm.write(f"# {base} · 素材文字稿\n\n")
         fm.write("> 每段素材的转写（带时间戳）。人看这份稿挑段；"
@@ -1112,14 +1249,17 @@ def mode_draft(args):
             ft.write(f"# {name}（时长 {dur:.0f} 秒）\n")
             try:
                 segments, _ = model.transcribe(
-                    c, language="zh", beam_size=5, vad_filter=True,
-                    initial_prompt="以下是普通话的内容片段，请使用简体中文输出。")
+                    c, language="zh", beam_size=5, vad_filter=True)
                 n = 0
                 for seg in segments:
                     text = seg.text.strip()
                     if not text:
                         continue
-                    if is_likely_song(seg, text):
+                    if _cc:
+                        text = _cc.convert(text)
+                    if not getattr(args, "keep_song", False) and is_non_speech(seg, text):
+                        continue
+                    if not getattr(args, "keep_song", False) and is_prompt_hallucination(text):
                         continue
                     n += 1
                     fm.write(f"- `{fmt(max(0, seg.start))}` {text}\n")
@@ -1137,7 +1277,7 @@ def mode_draft(args):
 def mode_select(args):
     """第三步：按选段单剪时段 → 统一化 → 拼接 → 可选字幕。"""
     src_path = args.video
-    folder = unzip_if_needed(src_path)
+    folder = unzip_if_needed(src_path, getattr(args, "workdir", None))
     clips = {os.path.basename(c): c for c in collect_videos(folder)}
     picks = parse_picks(args.picks)
     if not picks:
@@ -1193,9 +1333,9 @@ def mode_select(args):
             continue
         # 段级处理：字幕决策基于原始切片（防歌声乱入/防双字幕），再统一画面
         # 字幕策略由 --pick-sub 决定：
-        #   marked（默认）只有选段单标了 [字幕] 的段才转写烧字
-        #   all   每段都按智能规则烧
-        #   none  全不烧
+        #   all（默认）每段有人声就烧，选段单不用标 [字幕]
+        #   marked  只有选段单标了 [字幕] 的段才转写烧字（旧默认，省时间）
+        #   none    全不烧
         # 段级「只留画面」标记：[静音] → 丢掉原声，不转写不烧字
         want_mute = bool(p.get("want_mute"))
         if args.pick_sub == "marked":
@@ -1257,10 +1397,11 @@ def mode_select(args):
             f.write("- 只给选段单里标了 [字幕] 的段烧字幕（采访/发言段）\n")
             f.write("- 其余段完全不转写 → 快，也不会给空镜硬配字\n")
         elif args.pick_sub == "all":
-            f.write("- 每段都按智能规则烧：有人声、原片无字幕 → 烧\n")
+            f.write("- 默认策略：每段有人声就烧，选段单不必标 [字幕]\n")
         else:
             f.write("- 全片不烧字幕\n")
-        f.write("- 纯背景歌声 → vad 滤掉，不烧（AI 不瞎编歌词）\n")
+        f.write("- 纯标点/乱码/提示词幻觉 → 不烧（不是人声）\n")
+        f.write("- 真人讲话一律保留，个别同音错字请对照 .srt 人工校对\n")
         f.write("- 原片自带字幕 → OCR 检出，不烧（防双层）\n")
         _muted = sum(1 for p in picks if p.get("want_mute"))
         if _muted:
@@ -1286,9 +1427,16 @@ def mode_select(args):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("video", help="视频文件(长剪短) 或 素材文件夹/zip(散拼长)")
-    ap.add_argument("--model", default="small")
+    ap.add_argument("--model", default="base",
+                    help="语音模型：base(快,145MB,默认) / small(更准,483MB,慢2-3倍) / medium。大众电脑用 base 最快")
+    ap.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"],
+                    help="推理设备：auto=有独显自动走CUDA(快10-20倍)，无则CPU(默认)；可强制 cpu/cuda")
     ap.add_argument("--burn-sub", action="store_true",
-                    help="把字幕烧进画面（【注意】 仅当原片【没有】字幕时才用！）")
+                    help="（兼容旧命令）把字幕烧进画面；v8-fast 已默认烧，加不加都一样")
+    ap.add_argument("--no-burn-sub", action="store_true",
+                    help="不烧字幕。原片本来就有字幕时用（默认会自动烧，并由 OCR 闸门防双层）")
+    ap.add_argument("--keep-song", action="store_true",
+                    help="连非语音噪声也全部保留并烧字（兜底排查用；默认只丢纯标点/乱码）")
     ap.add_argument("--noise", default="-35dB", help="[长剪短]静音阈值，越负越灵敏")
     ap.add_argument("--dur", default="0.4", help="[长剪短]静音最短时长(秒)")
     # 散拼长专用
@@ -1308,9 +1456,9 @@ def main():
                     help="OCR 检出画面文字时仍强烧字幕（确认那些字是背景屏/标语、不是字幕时才用）")
     ap.add_argument("--no-sub", action="store_true",
                     help="完全不转写、不烧字幕（只要拼片/BGM 时用：快很多，也不用装 whisper）")
-    ap.add_argument("--pick-sub", choices=["marked", "all", "none"], default="marked",
-                    help="[选段模式]字幕策略：marked=只给选段单里标了[字幕]的段烧（默认）"
-                         " all=每段都按智能规则烧 none=全不烧")
+    ap.add_argument("--pick-sub", choices=["all", "marked", "none"], default="all",
+                    help="[选段模式]字幕策略：all=每段有人声就烧（默认，不用在选段单里标[字幕]）"
+                         " marked=只烧标了[字幕]的段 none=全不烧")
     ap.add_argument("--no-denoise", action="store_true",
                     help="关掉降噪链（默认开启：高通+谱降噪+低通，去空调声/人群嘈杂）")
     ap.add_argument("--denoise-strong", action="store_true",
@@ -1329,6 +1477,11 @@ def main():
     ap.add_argument("--outdir", default=None,
                     help="成品输出目录（默认：跟原视频放同一个文件夹，方便找）")
     args = ap.parse_args()
+
+    # 【要点】 默认就烧字幕。旧版 --burn-sub 默认关闭，学员直接跑一遍出片，
+    # 画面里明明有人说话却一条字幕都没有，还以为剪辑坏了。现在改为默认开，
+    # 由 has_burned_subtitle() 的 OCR 闸门自动防双层；确实不需要才加 --no-burn-sub。
+    args.burn_sub = not args.no_burn_sub
 
     # 【要点】 输出目录默认落在原视频旁边。
     # 老版本默认写到「技能目录/scripts/out」，学员剪完在技能目录里翻不到成品，还会把技能目录搞脏。
@@ -1358,8 +1511,8 @@ def main():
                 print(f" 未指定 BGM，自动使用技能自带：{os.path.basename(_self_bgm)}")
 
     # 选段模式的字幕策略（详见 mode_select 里的分支）
-    #   marked: 只有选段单标了 [字幕] 的段才转写烧字（默认，快且干净）
-    #   all:    每段都按智能规则烧
+    #   all:    每段有人声就烧（默认，选段单不标 [字幕] 也会有字幕）
+    #   marked: 只有选段单标了 [字幕] 的段才转写烧字（旧默认，省时间）
     #   none:   全不烧
     if args.pick_sub == "none":
         args.no_sub = True

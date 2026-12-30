@@ -296,6 +296,7 @@ def verify(skill_dir):
         "scripts/enhance.py",
         "scripts/effects.py",
         "scripts/fx_engine.py",
+        "scripts/talkcraft.py",
         "references/动效库配置说明.md",
         "references/effects.example.json",
     ]
@@ -317,6 +318,57 @@ def verify(skill_dir):
         rep.append("[!] 残留 %d 个 .pyc（不影响使用）" % len(junk))
 
     return ok, rep
+
+
+# ───────────────── 环境体检 ─────────────────
+def _candidate_pythons():
+    """列出本机可能可用的 python 解释器（WorkBuddy 自带优先）"""
+    cands = []
+    home = os.path.expanduser("~")
+    base = os.path.join(home, ".workbuddy", "binaries", "python", "envs")
+    if os.path.isdir(base):
+        for name in sorted(os.listdir(base)):
+            exe = os.path.join(base, name, "Scripts", "python.exe")
+            if os.path.isfile(exe):
+                cands.append(exe)
+    # PATH 上的 python
+    for exe in ("python", "python3"):
+        p = shutil.which(exe)
+        if p:
+            cands.append(p)
+    # 去重保序
+    seen, out = set(), []
+    for c in cands:
+        k = os.path.normcase(os.path.abspath(c))
+        if k not in seen:
+            seen.add(k)
+            out.append(c)
+    return out
+
+
+def _mods_of(python_exe, mods):
+    """问某个 python 有哪些模块，返回 dict"""
+    code = (
+        "import json,sys\n"
+        "r={'ver':sys.version.split()[0]}\n"
+        "for m in %r:\n"
+        "    try:\n"
+        "        __import__(m); r[m]=1\n"
+        "    except Exception:\n"
+        "        r[m]=0\n"
+        "print(json.dumps(r))\n" % (list(mods),)
+    )
+    rc, out, err = run_capture([python_exe, "-c", code], timeout=90)
+    if rc != 0:
+        return None
+    lines = [l for l in (out or "").strip().splitlines() if l.strip().startswith("{")]
+    if not lines:
+        return None
+    try:
+        import json as _json
+        return _json.loads(lines[-1])
+    except Exception:
+        return None
 
 
 # ───────────────── BGM 按需下载 ─────────────────
@@ -382,58 +434,6 @@ def download_bgm(skill_dir, files=("bgm_calm.mp3", "bgm.mp3", "bgm_synth.mp3")):
         log("  [!] 部分 BGM 未下载（不影响剪辑）；想配乐可手动从 Release 放入 assets/")
     return ok
 
-
-# ───────────────── 环境体检 ─────────────────
-def _candidate_pythons():
-    """列出本机可能可用的 python 解释器（WorkBuddy 自带优先）"""
-    cands = []
-    home = os.path.expanduser("~")
-    base = os.path.join(home, ".workbuddy", "binaries", "python", "envs")
-    if os.path.isdir(base):
-        for name in sorted(os.listdir(base)):
-            exe = os.path.join(base, name, "Scripts", "python.exe")
-            if os.path.isfile(exe):
-                cands.append(exe)
-    # PATH 上的 python
-    for exe in ("python", "python3"):
-        p = shutil.which(exe)
-        if p:
-            cands.append(p)
-    # 去重保序
-    seen, out = set(), []
-    for c in cands:
-        k = os.path.normcase(os.path.abspath(c))
-        if k not in seen:
-            seen.add(k)
-            out.append(c)
-    return out
-
-
-def _mods_of(python_exe, mods):
-    """问某个 python 有哪些模块，返回 dict"""
-    code = (
-        "import json,sys\n"
-        "r={'ver':sys.version.split()[0]}\n"
-        "for m in %r:\n"
-        "    try:\n"
-        "        __import__(m); r[m]=1\n"
-        "    except Exception:\n"
-        "        r[m]=0\n"
-        "print(json.dumps(r))\n" % (list(mods),)
-    )
-    rc, out, err = run_capture([python_exe, "-c", code], timeout=90)
-    if rc != 0:
-        return None
-    lines = [l for l in (out or "").strip().splitlines() if l.strip().startswith("{")]
-    if not lines:
-        return None
-    try:
-        import json as _json
-        return _json.loads(lines[-1])
-    except Exception:
-        return None
-
-
 def probe_env(skill_dir):
     """环境体检：python 依赖 / ffmpeg / 字体。返回 (推荐python, 报告行)"""
     rep = []
@@ -477,9 +477,8 @@ def probe_env(skill_dir):
     if bgm_found:
         rep.append("[OK] 自带 BGM 就位（%s）" % "、".join(bgm_found))
     else:
-        rep.append("[!] 当前没有自带 BGM：脚本会正常出片，但不会自动配乐。"
-                   "首次安装会自动下载；若环境无法联网，可从 GitHub Release 手动下载"
-                   "3 个 mp3 放进 assets/，或用 --bgm 传你自己的音乐")
+        rep.append("[!] 没有自带 BGM：脚本会正常出片，但不会自动配乐。"
+                   "要配乐就把音乐路径用 --bgm 传进去")
 
     # python 依赖
     best = None
@@ -506,7 +505,9 @@ def probe_env(skill_dir):
     rep.append("     已具备：" + (", ".join(have) if have else "（无）"))
     if miss_need:
         rep.append("[!] 缺少：" + ", ".join(miss_need))
-        rep.append("     补装命令：\"%s\" -m pip install %s" % (exe, " ".join(miss_need)))
+        rep.append("     快速补装（uv 优先+国内镜像，比裸 pip 快很多）：")
+        rep.append("       python install_deps.py          # 自动选 uv/pip + 镜像，装全套")
+        rep.append("       python install_deps.py --pretrain   # 顺便预下载 base 模型，首次剪不用等")
     else:
         rep.append("[OK] 必需依赖齐全")
     miss_opt = [m for m, _ in OPT_MODULES if not info.get(m)]
@@ -533,7 +534,7 @@ def smoke_test(skill_dir, python_exe=None):
         return ("ModuleNotFoundError" in txt and "No module named" in txt
                 and not any(k in txt for k in ("fx_engine", "autoclip")))
 
-    for mod in ("autoclip.py", "enhance.py", "effects.py"):
+    for mod in ("autoclip.py", "enhance.py", "effects.py", "talkcraft.py"):
         p = os.path.join(scripts_dir, mod)
         if not os.path.isfile(p):
             rep.append("[X] %s 不存在，无法冒烟测试" % mod)
@@ -731,13 +732,23 @@ def main():
         log("安装完成：%s" % target)
         log("")
         log("下一步（请原样转告用户）：")
-        if py:
+        # 提示要用「正在跑安装器的这个 python」：一键安装脚本已确认它依赖齐全。
+        # probe_env 选出的 py 只是体检评分最高的另一个解释器，写进提示会误导学员。
+        _run_py = sys.executable or py
+        if _run_py:
             log("  1. 用这个 python 跑（已装好依赖）：")
-            log("       \"%s\" \"%s\\autoclip.py\" 你的视频.mp4" % (py, os.path.join(target, "scripts")))
+            log("       \"%s\" \"%s\\autoclip.py\" 你的视频.mp4" % (_run_py, os.path.join(target, "scripts")))
         else:
-            log("  1. 先装依赖：pip install pillow imageio-ffmpeg faster-whisper")
+            log("  1. 先装依赖（快速版）：python install_deps.py")
+            log("     （uv 优先+国内镜像，比裸 pip 快很多；想预下载模型加 --pretrain）")
         log("  2. 新开一个对话（技能需在新会话中生效）")
-        log("  3. 首次剪视频会自动下载语音模型（约 483MB，一次性，需联网，不消耗积分；想更小可加 --model base 约 145MB）")
+        # 学员离线整包会自带 models/；有就别再提示「需联网下载」，免得误导
+        _bundled = os.path.isfile(os.path.join(
+            target, "models", "faster-whisper-base", "model.bin"))
+        if _bundled:
+            log("  3. 语音模型已随包内置（离线），第一次剪片也不用联网、不用等下载")
+        else:
+            log("  3. 首次剪视频会自动下载语音模型（默认 base 约 145MB，一次性，需联网，不消耗积分；想要更准可加 --model small 约 483MB）")
         log("  4. 以后直接说：把视频拖进对话框 + 发使用提示词即可")
         return 0
     finally:
